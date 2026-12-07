@@ -67,6 +67,41 @@ public final class FieldReader {
 	}
 
 	/**
+	 * Rejects setting {@code fieldNumber} of {@code type} while another member of
+	 * the same oneof is already set: proto3 JSON (and {@code JsonFormat}) rejects
+	 * an object naming two members of one oneof, rather than keeping the last.
+	 * {@code setCase} is the oneof's current case number (0 = not set). Setting the
+	 * same member again is not a conflict. Public so generated decoders (in other
+	 * packages) can call it with their builder's {@code getXxxCase()}.
+	 */
+	public static void checkOneofCase(JSONReader reader, int setCase, int fieldNumber, Descriptor type) {
+		if (setCase != 0 && setCase != fieldNumber) {
+			throw oneofConflict(reader, type.findFieldByNumber(fieldNumber), type.findFieldByNumber(setCase));
+		}
+	}
+
+	/**
+	 * Descriptor-based form of {@link #checkOneofCase}: a no-op unless {@code fd}
+	 * belongs to a real oneof (proto3 {@code optional} fields sit in synthetic
+	 * oneofs and never conflict).
+	 */
+	static void checkOneof(JSONReader reader, Message.Builder builder, FieldDescriptor fd) {
+		var oneof = fd.getRealContainingOneof();
+		if (oneof == null) {
+			return;
+		}
+		FieldDescriptor set = builder.getOneofFieldDescriptor(oneof);
+		if (set != null && set.getNumber() != fd.getNumber()) {
+			throw oneofConflict(reader, fd, set);
+		}
+	}
+
+	static JSONException oneofConflict(JSONReader reader, FieldDescriptor field, FieldDescriptor set) {
+		return new JSONException(reader.info("Cannot set field " + field.getFullName() + " because another field "
+				+ set.getFullName() + " belonging to the same oneof has already been set"));
+	}
+
+	/**
 	 * Reads a base64 string into a {@link ByteString}, normalizing decode errors to
 	 * {@link JSONException}. Public so generated decoders (in other packages) can
 	 * call it.

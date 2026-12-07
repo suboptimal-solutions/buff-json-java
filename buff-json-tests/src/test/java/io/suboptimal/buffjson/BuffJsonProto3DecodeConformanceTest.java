@@ -2,8 +2,12 @@ package io.suboptimal.buffjson;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.List;
+import java.util.Map;
+
 import com.alibaba.fastjson2.JSONException;
 import com.google.protobuf.*;
+import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.util.JsonFormat;
 import com.google.protobuf_test_messages.proto3.TestMessagesProto3.ForeignEnum;
 import com.google.protobuf_test_messages.proto3.TestMessagesProto3.TestAllTypesProto3;
@@ -51,6 +55,36 @@ class BuffJsonProto3DecodeConformanceTest {
 		assertThrows(JSONException.class, () -> RUNTIME_DECODER.decode(json, clazz), "runtime should reject: " + json);
 		assertThrows(JSONException.class, () -> REFLECTION_DECODER.decode(json, clazz),
 				"reflection should reject: " + json);
+	}
+
+	/**
+	 * Asserts that JSON setting two members of the same oneof is rejected with
+	 * {@link JSONException} on all three decode paths, and that the error names
+	 * both conflicting fields by full proto name (as {@code JsonFormat} does), so
+	 * the client can tell which alternative to drop. Also checks that
+	 * {@code JsonFormat} rejects the same input, keeping the test honest about the
+	 * reference behavior.
+	 */
+	private void assertOneofConflictRejected(String json, Class<? extends Message> clazz,
+			FieldDescriptor... conflicting) {
+		Message.Builder reference = Internal.getDefaultInstance(clazz).newBuilderForType();
+		assertThrows(InvalidProtocolBufferException.class, () -> JsonFormat.parser().merge(json, reference),
+				"JsonFormat reference should reject: " + json);
+		assertOneofConflictRejected(json, clazz, List.of(Map.entry("codegen", CODEGEN_DECODER),
+				Map.entry("runtime", RUNTIME_DECODER), Map.entry("reflection", REFLECTION_DECODER)), conflicting);
+	}
+
+	private static void assertOneofConflictRejected(String json, Class<? extends Message> clazz,
+			List<Map.Entry<String, BuffJsonDecoder>> decoders, FieldDescriptor... conflicting) {
+		// Report every path that still accepts the input, not just the first.
+		assertAll(decoders.stream().map(path -> () -> {
+			var ex = assertThrows(JSONException.class, () -> path.getValue().decode(json, clazz),
+					path.getKey() + " should reject: " + json);
+			for (FieldDescriptor fd : conflicting) {
+				assertTrue(ex.getMessage().contains(fd.getFullName()),
+						path.getKey() + ": error should name " + fd.getFullName() + ", got: " + ex.getMessage());
+			}
+		}));
 	}
 
 	// =========================================================================
@@ -365,6 +399,110 @@ class BuffJsonProto3DecodeConformanceTest {
 		@Test
 		void oneofWithDefaultValue() throws Exception {
 			assertDecodeMatchesOriginal(TestOneof.newBuilder().setIntValue(0).build());
+		}
+
+		// Edge case: several members of the same oneof in one JSON object. Proto3 JSON
+		// (and JsonFormat) rejects this; keeping the last member silently would drop
+		// an alternative the client sent, and the server could not tell.
+		// (Conformance: Required.Proto3.JsonInput.OneofFieldDuplicate.)
+
+		private static final FieldDescriptor INT_VALUE = TestOneof.getDescriptor().findFieldByName("int_value");
+		private static final FieldDescriptor STRING_VALUE = TestOneof.getDescriptor().findFieldByName("string_value");
+		private static final FieldDescriptor BOOL_VALUE = TestOneof.getDescriptor().findFieldByName("bool_value");
+		private static final FieldDescriptor MESSAGE_VALUE = TestOneof.getDescriptor().findFieldByName("message_value");
+		private static final FieldDescriptor ENUM_VALUE = TestOneof.getDescriptor().findFieldByName("enum_value");
+
+		@Test
+		void duplicateScalarMembersRejected() {
+			assertOneofConflictRejected("{\"intValue\":1,\"stringValue\":\"b\"}", TestOneof.class, INT_VALUE,
+					STRING_VALUE);
+			assertOneofConflictRejected("{\"stringValue\":\"b\",\"intValue\":1}", TestOneof.class, STRING_VALUE,
+					INT_VALUE);
+		}
+
+		@Test
+		void duplicateRejectedEvenWhenFirstMemberHoldsDefault() {
+			// A oneof member has presence: an explicit 0 / "" / false selects the case.
+			assertOneofConflictRejected("{\"intValue\":0,\"stringValue\":\"\"}", TestOneof.class, INT_VALUE,
+					STRING_VALUE);
+			assertOneofConflictRejected("{\"boolValue\":false,\"intValue\":0}", TestOneof.class, BOOL_VALUE, INT_VALUE);
+		}
+
+		@Test
+		void duplicateMessageAndEnumMembersRejected() {
+			assertOneofConflictRejected("{\"intValue\":1,\"messageValue\":{\"name\":\"x\"}}", TestOneof.class,
+					INT_VALUE, MESSAGE_VALUE);
+			assertOneofConflictRejected("{\"messageValue\":{},\"boolValue\":true}", TestOneof.class, MESSAGE_VALUE,
+					BOOL_VALUE);
+			assertOneofConflictRejected("{\"enumValue\":\"TEST_ENUM_BAR\",\"boolValue\":true}", TestOneof.class,
+					ENUM_VALUE, BOOL_VALUE);
+		}
+
+		@Test
+		void duplicateViaProtoFieldNameRejected() {
+			assertOneofConflictRejected("{\"int_value\":1,\"stringValue\":\"b\"}", TestOneof.class, INT_VALUE,
+					STRING_VALUE);
+			assertOneofConflictRejected("{\"intValue\":1,\"string_value\":\"b\"}", TestOneof.class, INT_VALUE,
+					STRING_VALUE);
+		}
+
+		@Test
+		void duplicateSeparatedByOtherFieldRejected() {
+			assertOneofConflictRejected("{\"intValue\":1,\"name\":\"n\",\"stringValue\":\"b\"}", TestOneof.class,
+					INT_VALUE, STRING_VALUE);
+		}
+
+		@Test
+		void duplicateInsideAnyRejected() {
+			TypeRegistry registry = TypeRegistry.newBuilder().add(TestOneof.getDescriptor()).build();
+			String typeUrl = "\"@type\":\"type.googleapis.com/" + TestOneof.getDescriptor().getFullName() + "\"";
+			// Independent decoders: setters mutate and return `this`, so chaining off
+			// a shared instance would alias the configurations.
+			var decoders = List.of(Map.entry("codegen", BuffJson.decoder().setTypeRegistry(registry)),
+					Map.entry("runtime", BuffJson.decoder().setTypeRegistry(registry).setGeneratedDecoders(false)),
+					Map.entry("reflection", BuffJson.decoder().setTypeRegistry(registry).setGeneratedDecoders(false)
+							.setTypedAccessors(false)));
+			// @type first: content decoded straight off the reader (fast path).
+			// @type last: content buffered and re-parsed (slow path).
+			for (String json : List.of("{\"value\":{" + typeUrl + ",\"intValue\":1,\"stringValue\":\"b\"}}",
+					"{\"value\":{\"intValue\":1,\"stringValue\":\"b\"," + typeUrl + "}}")) {
+				assertThrows(InvalidProtocolBufferException.class,
+						() -> JsonFormat.parser().usingTypeRegistry(registry).merge(json, TestAny.newBuilder()),
+						"JsonFormat reference should reject: " + json);
+				assertOneofConflictRejected(json, TestAny.class, decoders, INT_VALUE, STRING_VALUE);
+			}
+		}
+
+		// Don't-over-reject guards: these must keep decoding after the fix.
+
+		@Test
+		void nullForAnotherMemberIsNotAConflict() throws Exception {
+			// A JSON null means "absent" for an ordinary oneof member (JsonFormat agrees),
+			// so it neither selects the case nor conflicts with the member that does.
+			TestOneof expected = TestOneof.newBuilder().setIntValue(1).build();
+			for (String json : List.of("{\"intValue\":1,\"stringValue\":null}", "{\"stringValue\":null,\"intValue\":1}",
+					"{\"messageValue\":null,\"intValue\":1}")) {
+				TestOneof.Builder reference = TestOneof.newBuilder();
+				JsonFormat.parser().merge(json, reference);
+				assertEquals(expected, reference.build(), "JsonFormat reference for " + json);
+				assertEquals(expected, CODEGEN_DECODER.decode(json, TestOneof.class), "codegen: " + json);
+				assertEquals(expected, RUNTIME_DECODER.decode(json, TestOneof.class), "runtime: " + json);
+				assertEquals(expected, REFLECTION_DECODER.decode(json, TestOneof.class), "reflection: " + json);
+			}
+		}
+
+		@Test
+		void explicitPresenceFieldsAreNotOneofMembers() {
+			// proto3 `optional` fields sit in synthetic oneofs, one per field; setting
+			// all of them at once is valid.
+			String json = "{\"optionalInt32\":1,\"optionalString\":\"s\",\"optionalBool\":false,"
+					+ "\"optionalMessage\":{},\"optionalEnum\":\"TEST_ENUM_BAR\"}";
+			TestOptionalFields expected = TestOptionalFields.newBuilder().setOptionalInt32(1).setOptionalString("s")
+					.setOptionalBool(false).setOptionalMessage(NestedMessage.getDefaultInstance())
+					.setOptionalEnum(TestEnum.TEST_ENUM_BAR).build();
+			assertEquals(expected, CODEGEN_DECODER.decode(json, TestOptionalFields.class), "codegen");
+			assertEquals(expected, RUNTIME_DECODER.decode(json, TestOptionalFields.class), "runtime");
+			assertEquals(expected, REFLECTION_DECODER.decode(json, TestOptionalFields.class), "reflection");
 		}
 	}
 
@@ -1135,6 +1273,46 @@ class BuffJsonProto3DecodeConformanceTest {
 			// JSON null round-trips back to a present google.protobuf.NullValue field.
 			assertDecodeMatchesOriginal(
 					TestAllTypesProto3.newBuilder().setOneofNullValue(NullValue.NULL_VALUE).build());
+		}
+
+		private static final FieldDescriptor ONEOF_UINT32 = TestAllTypesProto3.getDescriptor()
+				.findFieldByName("oneof_uint32");
+		private static final FieldDescriptor ONEOF_STRING = TestAllTypesProto3.getDescriptor()
+				.findFieldByName("oneof_string");
+		private static final FieldDescriptor ONEOF_NULL_VALUE = TestAllTypesProto3.getDescriptor()
+				.findFieldByName("oneof_null_value");
+
+		@Test
+		void oneofFieldDuplicateRejected() {
+			// The exact input of conformance Required.Proto3.JsonInput.OneofFieldDuplicate.
+			assertOneofConflictRejected("{\"oneofUint32\":1,\"oneofString\":\"test\"}", TestAllTypesProto3.class,
+					ONEOF_UINT32, ONEOF_STRING);
+		}
+
+		@Test
+		void oneofNullValueMemberConflicts() {
+			// Unlike an ordinary member, null for a google.protobuf.NullValue member is a
+			// value (NULL_VALUE) and selects the case, so it conflicts either way round.
+			// Messages with such a field use the null-sensitive codegen branch.
+			assertOneofConflictRejected("{\"oneofNullValue\":null,\"oneofString\":\"x\"}", TestAllTypesProto3.class,
+					ONEOF_NULL_VALUE, ONEOF_STRING);
+			assertOneofConflictRejected("{\"oneofString\":\"x\",\"oneofNullValue\":null}", TestAllTypesProto3.class,
+					ONEOF_STRING, ONEOF_NULL_VALUE);
+		}
+
+		@Test
+		void oneofDuplicateInNestedMessagesRejected() {
+			// The conflict sits one level down, in a singular, repeated and map-value
+			// message, so each path's nested-message decoding is checked too.
+			String conflict = "{\"oneofUint32\":1,\"oneofString\":\"x\"}";
+			assertOneofConflictRejected("{\"optionalNestedMessage\":{\"corecursive\":" + conflict + "}}",
+					TestAllTypesProto3.class, ONEOF_UINT32, ONEOF_STRING);
+			assertOneofConflictRejected("{\"repeatedNestedMessage\":[{\"corecursive\":" + conflict + "}]}",
+					TestAllTypesProto3.class, ONEOF_UINT32, ONEOF_STRING);
+			assertOneofConflictRejected("{\"mapStringNestedMessage\":{\"k\":{\"corecursive\":" + conflict + "}}}",
+					TestAllTypesProto3.class, ONEOF_UINT32, ONEOF_STRING);
+			assertOneofConflictRejected("{\"recursiveMessage\":" + conflict + "}", TestAllTypesProto3.class,
+					ONEOF_UINT32, ONEOF_STRING);
 		}
 
 		@Test

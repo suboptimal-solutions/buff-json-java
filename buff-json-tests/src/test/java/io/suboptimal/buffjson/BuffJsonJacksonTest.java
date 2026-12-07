@@ -588,6 +588,27 @@ class BuffJsonJacksonTest {
 		}
 
 		@Test
+		void duplicateOneofMembersRejected() {
+			// Several members of one oneof must fail as in BuffJsonDecoder, not keep the
+			// last one silently. String and byte[] input take separate decode branches.
+			// (Conformance: Required.Proto3.JsonInput.OneofFieldDuplicate.)
+			String json = "{\"intValue\":1,\"stringValue\":\"b\"}";
+			assertNamesOneofConflict(assertThrows(Exception.class, () -> MAPPER.readValue(json, TestOneof.class)));
+			assertNamesOneofConflict(assertThrows(Exception.class,
+					() -> MAPPER.readValue(json.getBytes(StandardCharsets.UTF_8), TestOneof.class)));
+		}
+
+		// Jackson rewraps the adapter's IOException via
+		// JsonMappingException.fromUnexpectedIOE, which keeps the message but drops the
+		// cause, so the decoder's error is checked through the message.
+		private static void assertNamesOneofConflict(Exception ex) {
+			for (String field : List.of("io.suboptimal.buffjson.proto.TestOneof.int_value",
+					"io.suboptimal.buffjson.proto.TestOneof.string_value")) {
+				assertTrue(ex.getMessage().contains(field), "error should name " + field + ", got: " + ex.getMessage());
+			}
+		}
+
+		@Test
 		void malformedJsonThrows() {
 			String malformed = "{\"optionalInt32\": \"not-a-number\"}";
 			var ex = assertThrows(Exception.class, () -> MAPPER.readValue(malformed, TestAllScalars.class));

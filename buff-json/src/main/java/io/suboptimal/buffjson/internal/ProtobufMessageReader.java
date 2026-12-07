@@ -86,7 +86,6 @@ public final class ProtobufMessageReader implements ObjectReader<Message> {
 	 * DynamicMessage for the runtime path. Used for nested messages where the
 	 * concrete class is not known.
 	 */
-	@SuppressWarnings("unchecked")
 	public Message readMessage(JSONReader reader, Descriptor descriptor) {
 		if (useGenerated) {
 			BuffJsonGeneratedDecoder<Message> decoder = GeneratedDecoderRegistry.get(descriptor);
@@ -197,7 +196,7 @@ public final class ProtobufMessageReader implements ObjectReader<Message> {
 			FieldDescriptor fd = fieldInfo.descriptor();
 
 			if (reader.nextIfNull()) {
-				readNullField(builder, fd);
+				readNullField(reader, builder, fd);
 				continue;
 			}
 			if (fieldInfo.isMapField()) {
@@ -205,22 +204,32 @@ public final class ProtobufMessageReader implements ObjectReader<Message> {
 			} else if (fieldInfo.isRepeated()) {
 				FieldReader.readRepeated(reader, builder, fd, this);
 			} else {
+				// Before reading the value: the error points at the offending field, and a
+				// conflicting nested message is not parsed for nothing.
+				FieldReader.checkOneof(reader, builder, fd);
 				Object value = FieldReader.readValue(reader, builder, fd, this);
 				builder.setField(fd, value);
 			}
 		}
 	}
 
-	static void readNullField(Message.Builder builder, FieldDescriptor fd) {
+	/**
+	 * A JSON {@code null} means "absent", except for {@code google.protobuf.Value}
+	 * and {@code google.protobuf.NullValue} fields, where it is a value — and so,
+	 * in a oneof, selects the case and can conflict with another member.
+	 */
+	static void readNullField(JSONReader reader, Message.Builder builder, FieldDescriptor fd) {
 		if (fd.isRepeated()) {
 			return;
 		}
 		if (fd.getJavaType() == FieldDescriptor.JavaType.MESSAGE
 				&& "google.protobuf.Value".equals(fd.getMessageType().getFullName())) {
+			FieldReader.checkOneof(reader, builder, fd);
 			builder.setField(fd, com.google.protobuf.Value.newBuilder()
 					.setNullValue(com.google.protobuf.NullValue.NULL_VALUE).build());
 		} else if (fd.getJavaType() == FieldDescriptor.JavaType.ENUM
 				&& "google.protobuf.NullValue".equals(fd.getEnumType().getFullName())) {
+			FieldReader.checkOneof(reader, builder, fd);
 			builder.setField(fd, fd.getEnumType().findValueByNumber(0));
 		}
 	}
