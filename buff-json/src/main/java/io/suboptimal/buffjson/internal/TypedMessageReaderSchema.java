@@ -3,13 +3,17 @@ package io.suboptimal.buffjson.internal;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.WrongMethodTypeException;
 import java.util.HashMap;
 import java.util.Map;
 
 import com.alibaba.fastjson2.JSONReader;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
+import com.google.protobuf.Descriptors.OneofDescriptor;
 import com.google.protobuf.GeneratedMessage;
+import com.google.protobuf.Internal;
 import com.google.protobuf.Message;
 
 /**
@@ -45,6 +49,7 @@ public final class TypedMessageReaderSchema {
 			} catch (ReflectiveOperationException | IllegalArgumentException e) {
 				parser = fallback(fd);
 			}
+			parser = guardOneof(fd, builderClass, parser);
 			Field field = new Field(fd, parser);
 			fields.put(fd.getJsonName(), field);
 			fields.put(fd.getName(), field);
@@ -71,7 +76,7 @@ public final class TypedMessageReaderSchema {
 			if (field == null) {
 				reader.skipValue();
 			} else if (reader.nextIfNull()) {
-				ProtobufMessageReader.readNullField(builder, field.descriptor());
+				ProtobufMessageReader.readNullField(reader, builder, field.descriptor());
 			} else {
 				try {
 					field.parser().read(reader, builder, messageReader);
@@ -157,6 +162,45 @@ public final class TypedMessageReaderSchema {
 				}
 			}
 		};
+	}
+
+	/**
+	 * Wraps a oneof member's parser with the proto3 JSON duplicate-member check
+	 * (see {@link FieldReader#checkOneofCase}). The builder's {@code getXxxCase()}
+	 * is bound once, so the check is a direct call and an int compare; if it cannot
+	 * be bound, the descriptor-based {@link FieldReader#checkOneof} is used.
+	 */
+	private static Parser guardOneof(FieldDescriptor fd, Class<?> builderClass, Parser parser) {
+		OneofDescriptor oneof = fd.getRealContainingOneof();
+		if (oneof == null) {
+			return parser;
+		}
+		MethodHandle caseNumber;
+		try {
+			caseNumber = oneofCaseNumber(oneof, builderClass);
+		} catch (ReflectiveOperationException | IllegalArgumentException | WrongMethodTypeException e) {
+			return (r, b, mr) -> {
+				FieldReader.checkOneof(r, b, fd);
+				parser.read(r, b, mr);
+			};
+		}
+		int number = fd.getNumber();
+		Descriptor type = fd.getContainingType();
+		return (r, b, mr) -> {
+			FieldReader.checkOneofCase(r, (int) caseNumber.invokeExact(b), number, type);
+			parser.read(r, b, mr);
+		};
+	}
+
+	/** {@code (Message.Builder) -> int}: the builder's current case number. */
+	private static MethodHandle oneofCaseNumber(OneofDescriptor oneof, Class<?> builderClass)
+			throws ReflectiveOperationException {
+		MethodHandle getCase = LOOKUP
+				.unreflect(builderClass.getMethod("get" + ProtobufJavaNames.accessorSuffix(oneof.getName()) + "Case"))
+				.asType(MethodType.methodType(Internal.EnumLite.class, Message.Builder.class));
+		MethodHandle getNumber = LOOKUP.findVirtual(Internal.EnumLite.class, "getNumber",
+				MethodType.methodType(int.class));
+		return MethodHandles.filterReturnValue(getCase, getNumber);
 	}
 
 	private static Parser createMap(FieldDescriptor fd, String suffix, Class<?> messageClass, Class<?> builderClass)

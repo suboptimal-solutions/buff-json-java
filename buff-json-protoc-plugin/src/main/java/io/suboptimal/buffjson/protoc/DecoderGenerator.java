@@ -5,6 +5,7 @@ import java.util.Set;
 
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
+import com.google.protobuf.Descriptors.OneofDescriptor;
 
 /**
  * Generates a Java source file for a per-message-type JSON decoder. The
@@ -70,7 +71,7 @@ final class DecoderGenerator {
 			} else if (fd.isRepeated()) {
 				generateRepeatedFieldRead(sb, fd, protoToJavaClass, protoToDecoderClass, nullSensitive);
 			} else {
-				generateScalarFieldRead(sb, fd, protoToJavaClass, protoToDecoderClass, nullSensitive);
+				generateScalarFieldRead(sb, fd, messageClassName, protoToJavaClass, protoToDecoderClass, nullSensitive);
 			}
 		}
 
@@ -85,13 +86,18 @@ final class DecoderGenerator {
 
 	// --- Scalar field ---
 
-	private static void generateScalarFieldRead(StringBuilder sb, FieldDescriptor fd,
+	private static void generateScalarFieldRead(StringBuilder sb, FieldDescriptor fd, String messageClassName,
 			Map<String, String> protoToJavaClass, Map<String, String> protoToDecoderClass, boolean nullSensitive) {
 
 		String setter = "builder.set" + BuffJsonProtocPlugin.toCamelCase(fd.getName());
+		// Placed wherever the field is about to be set: a null sets a Value/NullValue
+		// field too, so the check comes first there; for any other field a null only
+		// means "absent" and must not conflict.
+		String oneofCheck = oneofCheck(fd, messageClassName);
 		sb.append("{\n");
 
 		if (nullSensitive && isValueField(fd)) {
+			emitOneofCheck(sb, oneofCheck, "                    ");
 			sb.append("                    if (reader.nextIfNull()) {\n");
 			sb.append("                        ").append(setter).append(
 					"(com.google.protobuf.Value.newBuilder().setNullValue(com.google.protobuf.NullValue.NULL_VALUE).build());\n");
@@ -101,6 +107,7 @@ final class DecoderGenerator {
 		} else if (nullSensitive && isNullValueField(fd)) {
 			// proto3 JSON: a null for a google.protobuf.NullValue field means NULL_VALUE
 			// (and, in a oneof, marks the case as set). Enum fields use the Value setter.
+			emitOneofCheck(sb, oneofCheck, "                    ");
 			sb.append("                    if (reader.nextIfNull()) {\n");
 			sb.append("                        ").append(setter).append("Value(0);\n");
 			sb.append("                    } else {\n");
@@ -108,13 +115,39 @@ final class DecoderGenerator {
 			sb.append("                    }\n");
 		} else if (nullSensitive) {
 			sb.append("                    if (!reader.nextIfNull()) {\n");
+			emitOneofCheck(sb, oneofCheck, "                        ");
 			emitValueRead(sb, fd, setter, protoToJavaClass, protoToDecoderClass, "                        ");
 			sb.append("                    }\n");
 		} else {
+			// Nulls were already skipped before the switch.
+			emitOneofCheck(sb, oneofCheck, "                    ");
 			emitValueRead(sb, fd, setter, protoToJavaClass, protoToDecoderClass, "                    ");
 		}
 
 		sb.append("                }\n");
+	}
+
+	/**
+	 * The statement rejecting a second member of the same oneof (proto3 JSON, like
+	 * {@code JsonFormat}), or {@code null} if {@code fd} is not in a real oneof
+	 * (proto3 {@code optional} fields sit in synthetic oneofs and never conflict).
+	 * {@code getXxxCase()} is a plain field read on the builder, so the check costs
+	 * an int compare; the descriptor is only consulted to build the error.
+	 */
+	private static String oneofCheck(FieldDescriptor fd, String messageClassName) {
+		OneofDescriptor oneof = fd.getRealContainingOneof();
+		if (oneof == null) {
+			return null;
+		}
+		return "io.suboptimal.buffjson.internal.FieldReader.checkOneofCase(reader, builder.get"
+				+ BuffJsonProtocPlugin.toCamelCase(oneof.getName()) + "Case().getNumber(), " + fd.getNumber() + ", "
+				+ messageClassName + ".getDescriptor());\n";
+	}
+
+	private static void emitOneofCheck(StringBuilder sb, String oneofCheck, String indent) {
+		if (oneofCheck != null) {
+			sb.append(indent).append(oneofCheck);
+		}
 	}
 
 	// --- Repeated field ---
