@@ -89,7 +89,15 @@ final class DecoderGenerator {
 			Map<String, String> protoToJavaClass, Map<String, String> protoToDecoderClass, boolean nullSensitive) {
 
 		String setter = "builder.set" + BuffJsonProtocPlugin.toCamelCase(fd.getName());
+		String oneofCheck = oneofDuplicateCheck(fd);
 		sb.append("{\n");
+
+		if (nullSensitive && (isValueField(fd) || isNullValueField(fd))) {
+			// null sets these fields (NULL_VALUE), so it counts as a oneof member too
+			if (!oneofCheck.isEmpty()) {
+				sb.append("                    ").append(oneofCheck);
+			}
+		}
 
 		if (nullSensitive && isValueField(fd)) {
 			sb.append("                    if (reader.nextIfNull()) {\n");
@@ -108,9 +116,15 @@ final class DecoderGenerator {
 			sb.append("                    }\n");
 		} else if (nullSensitive) {
 			sb.append("                    if (!reader.nextIfNull()) {\n");
+			if (!oneofCheck.isEmpty()) {
+				sb.append("                        ").append(oneofCheck);
+			}
 			emitValueRead(sb, fd, setter, protoToJavaClass, protoToDecoderClass, "                        ");
 			sb.append("                    }\n");
 		} else {
+			if (!oneofCheck.isEmpty()) {
+				sb.append("                    ").append(oneofCheck);
+			}
 			emitValueRead(sb, fd, setter, protoToJavaClass, protoToDecoderClass, "                    ");
 		}
 
@@ -333,6 +347,25 @@ final class DecoderGenerator {
 			case BOOLEAN -> "io.suboptimal.buffjson.internal.FieldReader.parseBoolKey(reader, keyStr)";
 			default -> throw new IllegalArgumentException("Unsupported map key type: " + keyFd.getJavaType());
 		};
+	}
+
+	/**
+	 * For a member of a real (non-synthetic) oneof, returns a statement rejecting a
+	 * second member of the same oneof in one JSON object (proto3 JSON spec,
+	 * conformance {@code OneofFieldDuplicate}); empty otherwise. The builder
+	 * already tracks the set case, so the check is a field read plus a compare,
+	 * emitted only on oneof members and only for non-null values (a JSON
+	 * {@code null} member means "absent"). The throw is out of line in
+	 * {@code FieldReader} to keep the hot method small.
+	 */
+	private static String oneofDuplicateCheck(FieldDescriptor fd) {
+		var oneof = fd.getRealContainingOneof();
+		if (oneof == null) {
+			return "";
+		}
+		return "if (builder.get" + BuffJsonProtocPlugin.toCamelCase(oneof.getName())
+				+ "Case().getNumber() != 0) throw io.suboptimal.buffjson.internal.FieldReader.duplicateOneof(reader, "
+				+ SourceLiterals.javaString(oneof.getFullName()) + ");\n";
 	}
 
 	private static boolean isValueField(FieldDescriptor fd) {

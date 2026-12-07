@@ -197,8 +197,11 @@ public final class ProtobufMessageReader implements ObjectReader<Message> {
 			FieldDescriptor fd = fieldInfo.descriptor();
 
 			if (reader.nextIfNull()) {
-				readNullField(builder, fd);
+				readNullField(reader, builder, fd);
 				continue;
+			}
+			if (fieldInfo.inRealOneof()) {
+				FieldReader.checkOneofUnset(reader, builder, fd);
 			}
 			if (fieldInfo.isMapField()) {
 				FieldReader.readMap(reader, builder, fd, this);
@@ -211,16 +214,23 @@ public final class ProtobufMessageReader implements ObjectReader<Message> {
 		}
 	}
 
-	static void readNullField(Message.Builder builder, FieldDescriptor fd) {
+	/**
+	 * Handles a JSON {@code null} field value: absent for everything except
+	 * {@code google.protobuf.Value} / {@code NullValue} fields, where it sets
+	 * NULL_VALUE (and therefore counts as a set oneof member).
+	 */
+	static void readNullField(JSONReader reader, Message.Builder builder, FieldDescriptor fd) {
 		if (fd.isRepeated()) {
 			return;
 		}
 		if (fd.getJavaType() == FieldDescriptor.JavaType.MESSAGE
 				&& "google.protobuf.Value".equals(fd.getMessageType().getFullName())) {
+			FieldReader.checkOneofUnset(reader, builder, fd);
 			builder.setField(fd, com.google.protobuf.Value.newBuilder()
 					.setNullValue(com.google.protobuf.NullValue.NULL_VALUE).build());
 		} else if (fd.getJavaType() == FieldDescriptor.JavaType.ENUM
 				&& "google.protobuf.NullValue".equals(fd.getEnumType().getFullName())) {
+			FieldReader.checkOneofUnset(reader, builder, fd);
 			builder.setField(fd, fd.getEnumType().findValueByNumber(0));
 		}
 	}

@@ -81,6 +81,7 @@ public final class MessageSchema {
 		private final boolean isRepeated;
 		private final boolean isMapField;
 		private final boolean hasPresence;
+		private final boolean inRealOneof;
 		private final FieldDescriptor mapKeyDescriptor;
 		private final FieldDescriptor mapValueDescriptor;
 
@@ -94,6 +95,7 @@ public final class MessageSchema {
 			this.isRepeated = fd.isRepeated();
 			this.isMapField = fd.isMapField();
 			this.hasPresence = fd.hasPresence();
+			this.inRealOneof = fd.getRealContainingOneof() != null;
 			this.mapKeyDescriptor = fd.isMapField() ? fd.getMessageType().findFieldByName("key") : null;
 			this.mapValueDescriptor = fd.isMapField() ? fd.getMessageType().findFieldByName("value") : null;
 		}
@@ -124,6 +126,14 @@ public final class MessageSchema {
 
 		public boolean isMapField() {
 			return isMapField;
+		}
+
+		/**
+		 * True for members of a real (non-synthetic, i.e. not proto3 {@code optional})
+		 * oneof.
+		 */
+		public boolean inRealOneof() {
+			return inRealOneof;
 		}
 
 		public boolean hasPresence() {

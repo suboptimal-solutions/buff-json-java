@@ -28,11 +28,6 @@ Required.Proto3.JsonInput.FloatFieldTooLarge
 Required.Proto3.JsonInput.FloatFieldTooSmall
 Required.Proto3.JsonInput.DoubleFieldTooLarge
 Required.Proto3.JsonInput.DoubleFieldTooSmall
-# Duplicate members of the same oneof (e.g. {"oneofUint32":1,"oneofString":"test"})
-# are accepted last-wins rather than rejected. Detecting duplicates requires
-# per-oneof "already seen" state threaded through both decode paths and the
-# codegen DecoderGenerator — too invasive for a single non-canonical case.
-Required.Proto3.JsonInput.OneofFieldDuplicate
 
 # --- Tier 3: non-canonical representation, value decoded is correct ---
 # Integer accepted with a leading zero / plus sign (e.g. "01", "+1", "-01") — the

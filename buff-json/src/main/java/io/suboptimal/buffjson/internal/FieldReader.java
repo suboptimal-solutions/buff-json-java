@@ -96,6 +96,28 @@ public final class FieldReader {
 	 * floats ({@code 2.0}, {@code 1e2}) are accepted per the spec. Public so
 	 * generated decoders (in other packages) can call it.
 	 */
+	/**
+	 * Builds the error for a JSON object that sets two members of the same oneof
+	 * (proto3 JSON spec; conformance {@code OneofFieldDuplicate}). Kept out of line
+	 * so callers' hot paths only carry a compare and a call to this cold method.
+	 */
+	public static JSONException duplicateOneof(JSONReader reader, String oneofFullName) {
+		return new JSONException(
+				reader.info("Multiple fields set for oneof '" + oneofFullName + "' (at most one member may be set)"));
+	}
+
+	/**
+	 * Throws if {@code fd} is a member of a real oneof that already has a member
+	 * set on {@code builder}. Reflection-path check; the codegen and typed paths
+	 * use the builder's generated {@code getXxxCase()} instead.
+	 */
+	static void checkOneofUnset(JSONReader reader, Message.Builder builder, FieldDescriptor fd) {
+		var oneof = fd.getRealContainingOneof();
+		if (oneof != null && builder.getOneofFieldDescriptor(oneof) != null) {
+			throw duplicateOneof(reader, oneof.getFullName());
+		}
+	}
+
 	public static int readStrictInt32(JSONReader reader) {
 		return (int) readStrictIntegral(reader, Integer.MIN_VALUE, Integer.MAX_VALUE, "int32");
 	}

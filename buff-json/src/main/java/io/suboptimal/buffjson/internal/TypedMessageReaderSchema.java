@@ -10,6 +10,7 @@ import com.alibaba.fastjson2.JSONReader;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.GeneratedMessage;
+import com.google.protobuf.Internal;
 import com.google.protobuf.Message;
 
 /**
@@ -45,6 +46,9 @@ public final class TypedMessageReaderSchema {
 			} catch (ReflectiveOperationException | IllegalArgumentException e) {
 				parser = fallback(fd);
 			}
+			if (fd.getRealContainingOneof() != null) {
+				parser = guardOneof(parser, fd, builderClass);
+			}
 			Field field = new Field(fd, parser);
 			fields.put(fd.getJsonName(), field);
 			fields.put(fd.getName(), field);
@@ -71,7 +75,7 @@ public final class TypedMessageReaderSchema {
 			if (field == null) {
 				reader.skipValue();
 			} else if (reader.nextIfNull()) {
-				ProtobufMessageReader.readNullField(builder, field.descriptor());
+				ProtobufMessageReader.readNullField(reader, builder, field.descriptor());
 			} else {
 				try {
 					field.parser().read(reader, builder, messageReader);
@@ -222,6 +226,37 @@ public final class TypedMessageReaderSchema {
 			case MESSAGE -> (fd.isRepeated()
 					? messageClass.getMethod("get" + suffix, int.class)
 					: messageClass.getMethod("get" + suffix)).getReturnType();
+		};
+	}
+
+	/**
+	 * Wraps a oneof member's parser so a second member of the same oneof in one
+	 * JSON object is rejected (proto3 JSON spec; conformance
+	 * {@code OneofFieldDuplicate}). Uses the builder's generated
+	 * {@code getXxxCase()} — the builder already tracks the set case, so the guard
+	 * is one call plus a compare, paid only on oneof members. Falls back to
+	 * {@code getOneofFieldDescriptor} if the case getter cannot be bound.
+	 */
+	private static Parser guardOneof(Parser inner, FieldDescriptor fd, Class<?> builderClass) {
+		var oneof = fd.getRealContainingOneof();
+		String oneofName = oneof.getFullName();
+		MethodHandle caseGetter;
+		try {
+			caseGetter = LOOKUP
+					.unreflect(
+							builderClass.getMethod("get" + ProtobufJavaNames.accessorSuffix(oneof.getName()) + "Case"))
+					.asType(MethodType.methodType(Internal.EnumLite.class, Message.Builder.class));
+		} catch (ReflectiveOperationException | IllegalArgumentException | ClassCastException e) {
+			return (r, b, mr) -> {
+				FieldReader.checkOneofUnset(r, b, fd);
+				inner.read(r, b, mr);
+			};
+		}
+		return (r, b, mr) -> {
+			if (((Internal.EnumLite) caseGetter.invokeExact(b)).getNumber() != 0) {
+				throw FieldReader.duplicateOneof(r, oneofName);
+			}
+			inner.read(r, b, mr);
 		};
 	}
 
